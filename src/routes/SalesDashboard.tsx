@@ -89,6 +89,36 @@ const SalesDashboard: Component = () => {
       .sort((a, b) => b.total - a.total);
   });
 
+  // ตารางรายเดือน: ใช้ปีที่เลือก (ถ้า "ทุกปี" ใช้ปีล่าสุด) ไม่สนตัวกรองเดือน
+  const tableYear = createMemo(() => year() ?? years()[0] ?? null);
+
+  const monthly = createMemo(() => {
+    const y = tableYear();
+    const rows = new Map<string, { name: string; qty: number[]; total: number[] }>();
+    const monthTotal = Array(12).fill(0) as number[];
+    if (y === null) return { rows: [], monthTotal };
+    for (const job of activeJobs()) {
+      const d = new Date(job.created_at!);
+      if (d.getFullYear() !== y) continue;
+      const m = d.getMonth();
+      for (const item of job.items || []) {
+        const name = itemName(item);
+        const r = rows.get(name) || { name, qty: Array(12).fill(0), total: Array(12).fill(0) };
+        r.qty[m] += Number(item.qty) || 0;
+        r.total[m] += Number(item.total) || 0;
+        rows.set(name, r);
+      }
+      monthTotal[m] += Number(job.total_price) || 0;
+    }
+    const sum = (a: number[]) => a.reduce((s, v) => s + v, 0);
+    return {
+      rows: [...rows.values()]
+        .map((r) => ({ ...r, qtySum: sum(r.qty), totalSum: sum(r.total) }))
+        .sort((a, b) => b.totalSum - a.totalSum),
+      monthTotal,
+    };
+  });
+
   const pct = (value: number) => (totalValue() > 0 ? (value / totalValue()) * 100 : 0);
 
   const periodLabel = () => {
@@ -240,6 +270,66 @@ const SalesDashboard: Component = () => {
             </div>
           </div>
         </div>
+
+        {/* Product x Month */}
+        <Show when={tableYear() !== null}>
+          <div class="bg-white rounded-lg shadow overflow-hidden mt-6">
+            <div class="bg-sky-50 px-4 py-3 border-b border-sky-200">
+              <h3 class="font-bold text-sky-800">📅 ผลิตอะไรไปบ้าง รายเดือน — ปี {tableYear()! + 543}</h3>
+              <p class="text-xs text-gray-500">ตัวบน = จำนวนชิ้น, ตัวล่าง = มูลค่า (บาท)</p>
+            </div>
+            <div class="overflow-x-auto">
+              <table class="min-w-full text-sm">
+                <thead class="bg-gray-50 text-gray-600">
+                  <tr>
+                    <th class="sticky left-0 bg-gray-50 px-3 py-2 text-left font-semibold">สินค้า / บริการ</th>
+                    <For each={MONTHS}>{(m) => <th class="px-3 py-2 text-right font-semibold whitespace-nowrap">{m}</th>}</For>
+                    <th class="px-3 py-2 text-right font-semibold bg-gray-100">รวม</th>
+                  </tr>
+                </thead>
+                <tbody class="divide-y">
+                  <Show when={monthly().rows.length === 0}>
+                    <tr>
+                      <td colSpan={14} class="p-4 text-center text-gray-500">ไม่มีข้อมูล</td>
+                    </tr>
+                  </Show>
+                  <For each={monthly().rows}>
+                    {(r) => (
+                      <tr class="hover:bg-gray-50">
+                        <td class="sticky left-0 bg-white px-3 py-2 font-medium min-w-[10rem]">{r.name}</td>
+                        <For each={r.qty}>
+                          {(q, i) => (
+                            <td class="px-3 py-2 text-right whitespace-nowrap">
+                              <Show when={q || r.total[i()]} fallback={<span class="text-gray-300">-</span>}>
+                                <div>{q.toLocaleString('th-TH')}</div>
+                                <div class="text-xs text-gray-400">{formatCurrency(r.total[i()])}</div>
+                              </Show>
+                            </td>
+                          )}
+                        </For>
+                        <td class="px-3 py-2 text-right whitespace-nowrap bg-gray-50 font-semibold">
+                          <div>{r.qtySum.toLocaleString('th-TH')}</div>
+                          <div class="text-xs text-gray-500">{formatCurrency(r.totalSum)}</div>
+                        </td>
+                      </tr>
+                    )}
+                  </For>
+                </tbody>
+                <tfoot class="bg-sky-50 font-bold text-sky-800 border-t-2 border-sky-200">
+                  <tr>
+                    <td class="sticky left-0 bg-sky-50 px-3 py-2">รายได้รวม (บาท)</td>
+                    <For each={monthly().monthTotal}>
+                      {(t) => <td class="px-3 py-2 text-right whitespace-nowrap">{t ? formatCurrency(t) : '-'}</td>}
+                    </For>
+                    <td class="px-3 py-2 text-right whitespace-nowrap bg-sky-100">
+                      {formatCurrency(monthly().monthTotal.reduce((s, v) => s + v, 0))}
+                    </td>
+                  </tr>
+                </tfoot>
+              </table>
+            </div>
+          </div>
+        </Show>
 
         <p class="text-xs text-gray-400 mt-4">* ไม่นับใบสั่งงานที่ยกเลิก</p>
       </Show>
