@@ -164,6 +164,11 @@ const SalesDashboard: Component = () => {
     ];
   });
 
+  // heatmap: ความเข้มของช่องตามมูลค่า เทียบกับช่องที่มูลค่าสูงสุดในตาราง
+  const maxCell = createMemo(() => Math.max(0, ...monthly().rows.flatMap((r) => r.total)));
+  const heat = (v: number) =>
+    v > 0 && maxCell() > 0 ? { 'background-color': `rgba(14, 165, 233, ${0.08 + 0.62 * (v / maxCell())})` } : {};
+
   const baht = (v: number) => formatCurrency(Math.round(v * 100) / 100);
 
   const pct = (value: number) => (totalValue() > 0 ? (value / totalValue()) * 100 : 0);
@@ -323,7 +328,7 @@ const SalesDashboard: Component = () => {
           <div class="bg-white rounded-lg shadow overflow-hidden mt-6">
             <div class="bg-sky-50 px-4 py-3 border-b border-sky-200">
               <h3 class="font-bold text-sky-800">📅 ผลิตอะไรไปบ้าง รายเดือน — ปี {tableYear()! + 543}</h3>
-              <p class="text-xs text-gray-500">ตัวบน = จำนวนชิ้น, ตัวล่าง = มูลค่า (บาท)</p>
+              <p class="text-xs text-gray-500">ตัวบน = จำนวนชิ้น, ตัวล่าง = มูลค่า (บาท) • สียิ่งเข้ม = มูลค่ายิ่งสูง</p>
             </div>
             <div class="overflow-x-auto">
               <table class="min-w-full text-sm">
@@ -346,10 +351,10 @@ const SalesDashboard: Component = () => {
                         <td class="sticky left-0 bg-white px-3 py-2 font-medium min-w-[10rem]">{r.name}</td>
                         <For each={r.qty}>
                           {(q, i) => (
-                            <td class="px-3 py-2 text-right whitespace-nowrap">
+                            <td class="px-3 py-2 text-right whitespace-nowrap" style={heat(r.total[i()])}>
                               <Show when={q || r.total[i()]} fallback={<span class="text-gray-300">-</span>}>
                                 <div>{q.toLocaleString('th-TH')}</div>
-                                <div class="text-xs text-gray-400">{formatCurrency(r.total[i()])}</div>
+                                <div class="text-xs text-gray-600">{formatCurrency(r.total[i()])}</div>
                               </Show>
                             </td>
                           )}
