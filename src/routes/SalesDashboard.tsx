@@ -3,6 +3,7 @@ import { useNavigate } from '@solidjs/router';
 import { useOrder } from '@/composables/useOrder';
 import { isAdmin } from '@/store/auth';
 import { formatCurrency } from '@/lib/utils';
+import { supabase } from '@/lib/supabase';
 import type { JobOrder, OrderItem } from '@/lib/types';
 
 const MONTHS = ['ม.ค.', 'ก.พ.', 'มี.ค.', 'เม.ย.', 'พ.ค.', 'มิ.ย.', 'ก.ค.', 'ส.ค.', 'ก.ย.', 'ต.ค.', 'พ.ย.', 'ธ.ค.'];
@@ -45,9 +46,22 @@ const SalesDashboard: Component = () => {
   const order = useOrder();
   const [year, setYear] = createSignal<number | null>(null);
   const [month, setMonth] = createSignal<number | null>(null);
+  // ยอดเงินทุกตัวด้านล่างเป็นค่าที่เซิร์ฟเวอร์คำนวณและเก็บไว้ตอนบันทึก หน้านี้แค่รวมยอด
+  const [rentals, setRentals] = createSignal<{ start_at: string; total_price: number }[]>([]);
+  const [materialOut, setMaterialOut] = createSignal<{ date: string; cost: number }[]>([]);
 
-  onMount(() => {
-    if (isAdmin()) order.fetchHistory();
+  onMount(async () => {
+    if (!isAdmin()) return;
+    order.fetchHistory();
+    const [r, l] = await Promise.all([
+      supabase.from('crs_rentals').select('start_at, total_price').neq('status', 'cancelled'),
+      supabase.from('crs_material_logs').select('action_date, created_at, cost_amount').eq('action_type', 'OUT'),
+    ]);
+    if (r.error || l.error) console.error(r.error || l.error);
+    setRentals((r.data || []).map((x) => ({ start_at: x.start_at, total_price: Number(x.total_price) || 0 })));
+    setMaterialOut(
+      (l.data || []).map((x) => ({ date: x.action_date || x.created_at, cost: Number(x.cost_amount) || 0 }))
+    );
   });
 
   // ไม่นับงานที่ยกเลิก
@@ -56,7 +70,12 @@ const SalesDashboard: Component = () => {
   );
 
   const years = createMemo(() =>
-    [...new Set(activeJobs().map((j) => new Date(j.created_at!).getFullYear()))].sort((a, b) => b - a)
+    [
+      ...new Set([
+        ...activeJobs().map((j) => new Date(j.created_at!).getFullYear()),
+        ...rentals().map((r) => new Date(r.start_at).getFullYear()),
+      ]),
+    ].sort((a, b) => b - a)
   );
 
   const jobs = createMemo(() =>
@@ -118,6 +137,34 @@ const SalesDashboard: Component = () => {
       monthTotal,
     };
   });
+
+  // รวมยอดรายเดือนของปีในตาราง: ค่าเช่านับตามวันเริ่มเช่า, ต้นทุนวัสดุนับตามวันที่เบิก
+  const byMonth = <T,>(list: T[], date: (x: T) => string, value: (x: T) => number) => {
+    const out = Array(12).fill(0) as number[];
+    for (const x of list) {
+      const d = new Date(date(x));
+      if (d.getFullYear() === tableYear()) out[d.getMonth()] += value(x);
+    }
+    return out;
+  };
+  const rentalByMonth = createMemo(() => byMonth(rentals(), (r) => r.start_at, (r) => r.total_price));
+  const costByMonth = createMemo(() => byMonth(materialOut(), (l) => l.date, (l) => l.cost));
+
+  const summaryRows = createMemo(() => {
+    const job = monthly().monthTotal;
+    const rent = rentalByMonth();
+    const cost = costByMonth();
+    const income = job.map((v, i) => v + rent[i]);
+    return [
+      { label: 'รายได้งานสั่งทำ', values: job, cls: '' },
+      { label: 'รายได้ค่าเช่า', values: rent, cls: '' },
+      { label: 'รวมรายได้', values: income, cls: 'text-green-700' },
+      { label: 'ต้นทุนวัสดุที่เบิก', values: cost, cls: 'text-red-600' },
+      { label: 'รายได้ − ต้นทุนวัสดุ', values: income.map((v, i) => v - cost[i]), cls: 'text-sky-900' },
+    ];
+  });
+
+  const baht = (v: number) => formatCurrency(Math.round(v * 100) / 100);
 
   const pct = (value: number) => (totalValue() > 0 ? (value / totalValue()) * 100 : 0);
 
@@ -315,23 +362,29 @@ const SalesDashboard: Component = () => {
                     )}
                   </For>
                 </tbody>
-                <tfoot class="bg-sky-50 font-bold text-sky-800 border-t-2 border-sky-200">
-                  <tr>
-                    <td class="sticky left-0 bg-sky-50 px-3 py-2">รายได้รวม (บาท)</td>
-                    <For each={monthly().monthTotal}>
-                      {(t) => <td class="px-3 py-2 text-right whitespace-nowrap">{t ? formatCurrency(t) : '-'}</td>}
-                    </For>
-                    <td class="px-3 py-2 text-right whitespace-nowrap bg-sky-100">
-                      {formatCurrency(monthly().monthTotal.reduce((s, v) => s + v, 0))}
-                    </td>
-                  </tr>
+                <tfoot class="bg-sky-50 font-bold text-sky-800 border-t-2 border-sky-200 divide-y divide-sky-100">
+                  <For each={summaryRows()}>
+                    {(row) => (
+                      <tr class={row.cls}>
+                        <td class="sticky left-0 bg-sky-50 px-3 py-2 whitespace-nowrap">{row.label} (บาท)</td>
+                        <For each={row.values}>
+                          {(t) => <td class="px-3 py-2 text-right whitespace-nowrap">{t ? baht(t) : '-'}</td>}
+                        </For>
+                        <td class="px-3 py-2 text-right whitespace-nowrap bg-sky-100">
+                          {baht(row.values.reduce((s, v) => s + v, 0))}
+                        </td>
+                      </tr>
+                    )}
+                  </For>
                 </tfoot>
               </table>
             </div>
           </div>
         </Show>
 
-        <p class="text-xs text-gray-400 mt-4">* ไม่นับใบสั่งงานที่ยกเลิก</p>
+        <p class="text-xs text-gray-400 mt-4">
+          * ไม่นับใบสั่งงาน/ใบเช่าที่ยกเลิก • ค่าเช่าไม่รวมค่าเสียหาย • ต้นทุนวัสดุ = จำนวนที่เบิก × ราคาทุน ณ วันเบิก
+        </p>
       </Show>
     </div>
   );

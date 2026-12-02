@@ -191,6 +191,8 @@ export interface MaterialLog {
   width_used?: number;
   length_used?: number;
   current_qty_snapshot: number;
+  unit_cost?: number;   // set by the server: cost per unit at the time of the movement
+  cost_amount?: number; // set by the server: |qty_change| × unit_cost
   note?: string;
   action_by: string;
   action_date: string;

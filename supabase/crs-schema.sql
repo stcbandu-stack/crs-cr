@@ -531,3 +531,198 @@ revoke execute on function crs_private.purge_job_images() from public, anon, aut
 
 -- 20:00 UTC = 03:00 Bangkok, when nobody is working.
 select cron.schedule('crs-purge-job-images-daily', '0 20 * * *', 'select crs_private.purge_job_images()');
+
+-- ============================================================================
+-- 4. Money computed by the server (job, rental and material-cost totals)
+-- ============================================================================
+-- Money is computed by the database on write and stored; the client's numbers
+-- are only a preview and get overwritten. Stored values are snapshots: they are
+-- never recomputed retroactively (see docs/PRICING_REFACTOR_PLAN.md).
+
+-- jsonb number -> float8; anything else (missing, string, null) -> 0
+create function crs_private.jnum(v jsonb) returns float8
+language sql immutable set search_path = ''
+as $$ select case when jsonb_typeof(v) = 'number' then v::text::float8 else 0 end $$;
+
+-- One job-order line, mirroring src/lib/pricing.ts exactly. float8 is used on
+-- purpose: it is the same IEEE double as JS, so Math.ceil quirks match
+-- (1.1 x 1.1 x 100 -> 122), which the business rules require.
+create function crs_private.calc_job_item(v jsonb) returns jsonb
+language plpgsql immutable set search_path = ''
+as $$
+declare
+  base float8;
+  w float8 := crs_private.jnum(v->'w');
+  h float8 := crs_private.jnum(v->'h');
+  area float8;
+  price float8;
+  qty float8 := case when jsonb_typeof(v->'qty') = 'number' then (v->>'qty')::float8 else 1 end;
+begin
+  if v->'service'->>'service_name' = 'อื่นๆ' then
+    base := 0;
+  else
+    base := coalesce(nullif(crs_private.jnum(v->'base_price'), 0), crs_private.jnum(v->'service'->'unit_price'));
+  end if;
+
+  if v->>'unit' = 'cm' then
+    area := (w / 100) * (h / 100);
+  else
+    area := w * h;
+  end if;
+
+  if base = 0 then
+    price := crs_private.jnum(v->'price');      -- manually keyed price
+  elsif area > 0 then
+    price := ceil(area * base);
+  else
+    price := ceil(base);
+  end if;
+
+  return v || jsonb_build_object('base_price', base, 'price', price, 'total', price * qty);
+end $$;
+
+-- Lines identical to a line already saved keep their stored snapshot; any line
+-- that is new or edited is priced by the server. total_price = sum of lines.
+create function crs_private.compute_job_totals() returns trigger
+language plpgsql set search_path = ''
+as $$
+declare
+  old_items jsonb := '[]'::jsonb;
+  line jsonb;
+  out_items jsonb := '[]'::jsonb;
+  grand float8 := 0;
+begin
+  if tg_op = 'UPDATE' and jsonb_typeof(old.items) = 'array' then
+    old_items := old.items;
+  end if;
+  if jsonb_typeof(new.items) is distinct from 'array' then
+    new.items := '[]'::jsonb;
+  end if;
+
+  for line in select value from jsonb_array_elements(new.items) loop
+    if not exists (select 1 from jsonb_array_elements(old_items) o where o.value = line) then
+      line := crs_private.calc_job_item(line);
+    end if;
+    out_items := out_items || jsonb_build_array(line);
+    grand := grand + crs_private.jnum(line->'total');
+  end loop;
+
+  new.items := out_items;
+  new.total_price := grand;
+  return new;
+end $$;
+
+create trigger crs_job_orders_compute_totals
+  before insert or update of items, total_price on public.crs_job_orders
+  for each row execute function crs_private.compute_job_totals();
+
+-- Rentals: billed per day, inclusive of the return day (src/lib/rental.ts).
+create function crs_private.compute_rental_totals() returns trigger
+language plpgsql set search_path = ''
+as $$
+begin
+  if new.end_at < new.start_at then
+    raise exception 'end_at must not be before start_at';
+  end if;
+  new.billed_unit := 'day';
+  new.billed_qty := round(extract(epoch from new.end_at - new.start_at) / 86400) + 1;
+  new.total_price := coalesce(
+    (select sum(i.line_total) from public.crs_rental_items i where i.rental_id = new.rental_id), 0);
+  return new;
+end $$;
+
+create trigger crs_rentals_compute_totals
+  before insert or update of start_at, end_at, billed_unit, billed_qty, total_price on public.crs_rentals
+  for each row execute function crs_private.compute_rental_totals();
+
+-- Rental lines: the daily rate is copied from the asset when the line is
+-- created and stays fixed after that (later price changes don't touch it).
+create function crs_private.compute_rental_item() returns trigger
+language plpgsql set search_path = ''
+as $$
+declare days numeric;
+begin
+  if tg_op = 'INSERT' then
+    select a.daily_rate, a.name into new.daily_rate, new.asset_name
+      from public.crs_rental_assets a where a.id = new.asset_id;
+  else
+    new.daily_rate := old.daily_rate;
+    new.asset_id := old.asset_id;
+    new.asset_name := old.asset_name;
+  end if;
+  select r.billed_qty into days from public.crs_rentals r where r.rental_id = new.rental_id;
+  new.line_total := round(new.daily_rate * coalesce(days, 0), 2);
+  return new;
+end $$;
+
+create trigger crs_rental_items_compute
+  before insert or update on public.crs_rental_items
+  for each row execute function crs_private.compute_rental_item();
+
+-- Keep the rental's total in step with its lines.
+create function crs_private.sync_rental_total() returns trigger
+language plpgsql set search_path = ''
+as $$
+declare rid text := coalesce(new.rental_id, old.rental_id);
+begin
+  update public.crs_rentals r
+     set total_price = coalesce((select sum(i.line_total) from public.crs_rental_items i where i.rental_id = rid), 0)
+   where r.rental_id = rid;
+  return null;
+end $$;
+
+create trigger crs_rental_items_sync_total
+  after insert or update of line_total or delete on public.crs_rental_items
+  for each row execute function crs_private.sync_rental_total();
+
+-- If the rental period changes, re-price its lines (same fixed daily rates).
+create function crs_private.reprice_rental_items() returns trigger
+language plpgsql set search_path = ''
+as $$
+begin
+  update public.crs_rental_items i set line_total = 0 where i.rental_id = new.rental_id;
+  return null;
+end $$;
+
+create trigger crs_rentals_reprice_items
+  after update of start_at, end_at on public.crs_rentals
+  for each row when (old.billed_qty is distinct from new.billed_qty)
+  execute function crs_private.reprice_rental_items();
+
+-- Material logs: the cost per unit at the time of the movement is stored on
+-- the log, so later edits to a material's cost don't rewrite past costs.
+alter table public.crs_material_logs
+  add column unit_cost numeric not null default 0,
+  add column cost_amount numeric not null default 0;
+
+create function crs_private.compute_material_log_cost() returns trigger
+language plpgsql set search_path = ''
+as $$
+begin
+  if tg_op = 'INSERT' then
+    select coalesce(m.cost_per_unit, 0) into new.unit_cost
+      from public.crs_materials m where m.id = new.material_id;
+    new.unit_cost := coalesce(new.unit_cost, 0);
+  else
+    new.unit_cost := old.unit_cost;
+  end if;
+  new.cost_amount := abs(coalesce(new.qty_change, 0)) * new.unit_cost;
+  return new;
+end $$;
+
+-- Existing logs: the cost at the time was never recorded, so they take the
+-- material's current cost once. Runs before the trigger exists.
+update public.crs_material_logs l
+   set unit_cost = coalesce(m.cost_per_unit, 0),
+       cost_amount = abs(coalesce(l.qty_change, 0)) * coalesce(m.cost_per_unit, 0)
+  from public.crs_materials m
+ where m.id = l.material_id;
+
+create trigger crs_material_logs_compute_cost
+  before insert or update on public.crs_material_logs
+  for each row execute function crs_private.compute_material_log_cost();
+
+revoke execute on all functions in schema crs_private from public, anon;
+grant execute on function crs_private.is_member(), crs_private.is_admin() to authenticated;
+-- called from inside the triggers above, which run as the signed-in user
+grant execute on function crs_private.jnum(jsonb), crs_private.calc_job_item(jsonb) to authenticated;

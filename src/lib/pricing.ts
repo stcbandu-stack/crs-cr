@@ -1,6 +1,8 @@
 // ============ Pricing — Single Source of Truth ============
 // กฎคำนวณราคาทั้งหมดของใบสั่งงานอยู่ที่ไฟล์นี้ที่เดียว
 // ดูเหตุผลการออกแบบและนโยบายความเข้ากันได้กับข้อมูลเก่าใน docs/PRICING_REFACTOR_PLAN.md
+// ⚠️ ยอดที่บันทึกจริงคำนวณโดย DB (crs_private.calc_job_item ใน supabase/crs-schema.sql ส่วนที่ 4)
+//    ฝั่งนี้เป็นแค่ตัวแสดงผลก่อนบันทึก — แก้สูตรที่นี่ต้องแก้ใน DB ให้ตรงกันด้วย
 
 import type { OrderItem, Service } from './types';
 
